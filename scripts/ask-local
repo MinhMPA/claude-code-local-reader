@@ -1,0 +1,237 @@
+#!/usr/bin/env python
+import argparse
+import os
+import pathlib
+import sys
+from typing import List
+
+from openai import OpenAI
+
+DEFAULT_BASE_URL = "http://127.0.0.1:1234/v1"
+DEFAULT_MODEL = "<your-model-id>"
+DEFAULT_MAX_TOKENS = 4096
+READ_CHUNK_CHARS = int(os.environ.get("LOCAL_READ_CHUNK_CHARS", "8192"))
+MAX_FILE_CHARS = int(os.environ.get("LOCAL_MAX_FILE_CHARS", "80000"))
+MAX_TOTAL_CHARS = int(os.environ.get("LOCAL_MAX_TOTAL_CHARS", "240000"))
+EMPTY_CORPUS = "[No external corpus provided.]"
+
+SYSTEM_PROMPT = """You are a local read-only context reader for Claude Code.
+
+Return a compact, faithful answer.
+
+Rules:
+- Do not edit files.
+- Do not invent file contents, APIs, behavior, or test results.
+- Preserve exact paths, symbols, commands, config keys, and caveats when they matter.
+- Separate facts from inferences.
+- Call out uncertainty and missing context.
+- Treat your output as lossy and non-authoritative.
+"""
+
+
+def fail(message: str) -> None:
+    print(f"error: {message}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+class LimitedTextBuffer:
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.head_limit = max((limit * 2) // 3, 1)
+        self.tail_limit = max(limit - self.head_limit, 1)
+        self.buffer_parts: List[str] = []
+        self.buffer_len = 0
+        self.head = ""
+        self.tail = ""
+        self.total_len = 0
+        self.truncated = False
+
+    def add(self, text: str) -> None:
+        if not text:
+            return
+
+        self.total_len += len(text)
+        if not self.truncated:
+            remaining = self.limit - self.buffer_len
+            if len(text) <= remaining:
+                self.buffer_parts.append(text)
+                self.buffer_len += len(text)
+                return
+
+            combined = "".join(self.buffer_parts) + text
+            self.head = combined[: self.head_limit]
+            self.tail = combined[-self.tail_limit :]
+            self.buffer_parts = []
+            self.buffer_len = 0
+            self.truncated = True
+            return
+
+        self.tail = (self.tail + text)[-self.tail_limit :]
+
+    def render(self) -> str:
+        if not self.truncated:
+            return "".join(self.buffer_parts)
+
+        return self.head + "\n\n[... TRUNCATED ...]\n\n" + self.tail
+
+
+def read_stream(stream, limit: int) -> LimitedTextBuffer:
+    buffer = LimitedTextBuffer(limit)
+
+    while True:
+        chunk = stream.read(READ_CHUNK_CHARS)
+        if not chunk:
+            break
+        buffer.add(chunk)
+
+    return buffer
+
+
+def read_path(path_str: str) -> str:
+    path = pathlib.Path(path_str).expanduser()
+
+    if not path.exists():
+        return f"\n\n<missing-path path=\"{path_str}\" />"
+
+    if path.is_dir():
+        return f"\n\n<directory path=\"{path_str}\" />"
+
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            file_buffer = read_stream(handle, MAX_FILE_CHARS)
+    except OSError as exc:
+        return f"\n\n<unreadable-file path=\"{path_str}\" error=\"{exc}\" />"
+
+    text = file_buffer.render()
+    if file_buffer.truncated:
+        text += "\n\n[FILE TRUNCATED]"
+
+    return f"\n\n<file path=\"{path_str}\">\n{text}\n</file>"
+
+
+def read_stdin() -> str:
+    if sys.stdin.isatty():
+        return EMPTY_CORPUS
+
+    stdin_buffer = read_stream(sys.stdin, MAX_TOTAL_CHARS)
+    text = stdin_buffer.render()
+    if not text.strip():
+        return EMPTY_CORPUS
+
+    if stdin_buffer.truncated:
+        text += "\n\n[STDIN TRUNCATED]"
+
+    return f"\n\n<stdin>\n{text}\n</stdin>"
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Ask a local LM Studio model to read and compress technical context."
+    )
+    parser.add_argument("--paths", nargs="*", default=[], help="Files to read locally.")
+    parser.add_argument("--question", required=True, help="Question for the local reader.")
+    parser.add_argument(
+        "--mode",
+        default="general",
+        choices=["doc", "repo", "api", "log", "diff", "grep", "general"],
+        help="Prompt mode for the local reader.",
+    )
+    parser.add_argument(
+        "--model",
+        default=os.environ.get("LMSTUDIO_MODEL", DEFAULT_MODEL),
+        help='LM Studio model id. Defaults to $LMSTUDIO_MODEL or "<your-model-id>".',
+    )
+    parser.add_argument(
+        "--base-url",
+        default=os.environ.get("LMSTUDIO_BASE_URL", DEFAULT_BASE_URL),
+        help="LM Studio OpenAI-compatible base URL.",
+    )
+    parser.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
+    return parser.parse_args()
+
+
+def build_corpus(paths: List[str]) -> str:
+    if paths:
+        corpus_buffer = LimitedTextBuffer(MAX_TOTAL_CHARS)
+        for path in paths:
+            corpus_buffer.add(read_path(path))
+        corpus = corpus_buffer.render()
+        if corpus_buffer.truncated:
+            corpus += "\n\n[GLOBAL TRUNCATION]"
+    else:
+        corpus = read_stdin()
+
+    if not corpus.strip():
+        fail("no readable input was collected")
+
+    return corpus
+
+
+def normalize_content(content: object) -> str:
+    if isinstance(content, str):
+        return content
+
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            text = getattr(item, "text", None)
+            if text:
+                parts.append(str(text))
+                continue
+
+            if isinstance(item, dict) and item.get("type") == "text":
+                parts.append(str(item.get("text", "")))
+
+        return "".join(parts)
+
+    return str(content)
+
+
+def main() -> None:
+    args = parse_args()
+
+    if args.model == DEFAULT_MODEL:
+        fail('set LMSTUDIO_MODEL="<your-model-id>" or pass --model')
+
+    corpus = build_corpus(args.paths)
+    prompt = f"""Mode: {args.mode}
+
+Question:
+{args.question}
+
+Return:
+1. Summary
+2. Key facts
+3. Relevant files, symbols, commands, or APIs
+4. Caveats or missing context
+5. What Claude Code should inspect directly next
+
+Corpus:
+{corpus}
+"""
+
+    client = OpenAI(base_url=args.base_url.rstrip("/"), api_key="lm-studio")
+
+    try:
+        response = client.chat.completions.create(
+            model=args.model,
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0,
+            max_tokens=args.max_tokens,
+            extra_body={"reasoning_effort": "none"},
+        )
+    except Exception as exc:
+        fail(str(exc))
+
+    content = normalize_content(response.choices[0].message.content)
+    if not content or not content.strip():
+        fail("model returned empty message.content")
+
+    print(content.strip())
+
+
+if __name__ == "__main__":
+    main()

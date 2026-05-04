@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ask-local --mode api --max-tokens 4096 --paths "$@" \
+  --question "Extract the public API surface, inputs, outputs, important conventions, side effects, and caveats from this source."

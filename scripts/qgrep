@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ask-local --mode grep --max-tokens 4096 \
+  --question "Summarize these grep or ripgrep results, rank the most relevant files, and identify what Claude Code should inspect directly."

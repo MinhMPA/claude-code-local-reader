@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ask-local --mode doc --max-tokens 4096 --paths "$@" \
+  --question "Summarize the important setup, usage, constraints, caveats, and direct-inspection follow-ups from this documentation."
